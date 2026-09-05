@@ -2058,11 +2058,10 @@ fn run_oauth_flow(client_id: &str) -> Result<(), SpotifyApiError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppModel, Message,
-        LikeIcon, LikeState, MprisDiagnosticState, PanelDiagnosticSnapshot, diagnostics_changed,
-        is_popup_id, like_button_presentation, mpris_transition_changed, PopupNavigation,
-        PopupPage, UpdateState, apply_check_result, apply_install_result, begin_check,
-        begin_install, result_matches_current_track, should_log_resize,
+        AppModel, LikeIcon, LikeState, Message, MprisDiagnosticState, PanelDiagnosticSnapshot,
+        PopupNavigation, PopupPage, UpdateState, apply_check_result, apply_install_result,
+        begin_check, begin_install, diagnostics_changed, is_popup_id, like_button_presentation,
+        mpris_transition_changed, result_matches_current_track, should_log_resize,
     };
     use crate::mpris::MprisFailureKind;
     use crate::update::{CheckError, InstallKind, InstallOutcome, ReleaseInfo};
@@ -2246,9 +2245,7 @@ mod tests {
 
         // Exercise the same message emitted by the Settings text input so the
         // test covers user-edited state rather than seeding the field directly.
-        drop(app.update(Message::SpotifyClientIdInput(
-            edited_client_id.to_string(),
-        )));
+        drop(app.update(Message::SpotifyClientIdInput(edited_client_id.to_string())));
 
         for _ in 0..8 {
             drop(app.update(Message::OpenSpotifySettings));

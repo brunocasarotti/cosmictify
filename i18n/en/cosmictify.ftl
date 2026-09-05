@@ -41,3 +41,26 @@ spotify-error-rate-limited = Spotify is rate limiting requests — try again sho
 spotify-error-network = Could not reach Spotify — check your connection
 spotify-error-api = Spotify rejected the library request — reconnect and try again
 spotify-client-id-invalid = Invalid Client ID (must be 32 hex characters)
+
+# Updates
+updates-title = Updates
+updates-installed-version = Installed version:
+updates-available-version = New version available:
+updates-release-notes = Release notes
+updates-check = Check for updates
+updates-checking = Checking for updates…
+updates-up-to-date = Cosmictify is up to date.
+updates-network-error = Could not reach GitHub. Check your connection and try again.
+updates-check-error = GitHub returned release information that Cosmictify could not use. Try again or visit the official releases page.
+updates-local-explanation = Install the update in your user account. Cosmictify will not restart automatically; reload the applet when you are ready.
+updates-deb-explanation = Download the official package and open the system installer for confirmation. Reload the applet after installation.
+updates-unsupported = This installation cannot be updated automatically. Open the official release for installation options.
+updates-development = This is a development build, so Cosmictify will not replace its files. Open the official release or update the source tree instead.
+updates-install = Install update
+updates-open-installer = Download and open installer
+updates-open-release = Open release
+updates-installing = Downloading and installing… Do not close Cosmictify until this finishes.
+updates-opening-installer = Downloading the package and opening the system installer…
+updates-installed = Update installed. Reload Cosmictify when you are ready to use the new version; it will not restart automatically.
+updates-installer-opened = The system installer was opened. Complete installation there, then reload Cosmictify when you are ready.
+updates-install-error = The update action could not be completed. Your settings were not changed. Try again or open the release for manual steps.

@@ -11,6 +11,9 @@ use crate::spotify::{
     self, KeyringError, LoopbackError, OAuthState, SecretServiceTokenStore, SpotifyApiError,
     SpotifyClient, TokenStore,
 };
+use crate::update::{
+    self, CheckError, InstallAction, InstallError, InstallKind, InstallOutcome, ReleaseInfo,
+};
 use crate::{art, fl};
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
@@ -261,6 +264,60 @@ fn localized_like_label(key: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateState {
+    Idle,
+    Checking {
+        operation_id: u64,
+    },
+    UpToDate,
+    Available {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+    },
+    NetworkError,
+    CheckError,
+    Installing {
+        operation_id: u64,
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+    },
+    Installed(InstallOutcome),
+    InstallError {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+    },
+    Development {
+        release: ReleaseInfo,
+    },
+}
+
+impl UpdateState {
+    fn is_busy(&self) -> bool {
+        matches!(self, Self::Checking { .. } | Self::Installing { .. })
+    }
+
+    fn release(&self) -> Option<(&ReleaseInfo, InstallKind)> {
+        match self {
+            Self::Available {
+                release,
+                install_kind,
+            }
+            | Self::Installing {
+                release,
+                install_kind,
+                ..
+            }
+            | Self::InstallError {
+                release,
+                install_kind,
+            } => Some((release, *install_kind)),
+            Self::Development { release } => Some((release, InstallKind::Development)),
+            _ => None,
+        }
+    }
+}
+
 pub struct AppModel {
     core: cosmic::Core,
     /// Cosmic config handle for reading/writing app settings.
@@ -284,6 +341,8 @@ pub struct AppModel {
     spotify_client: Option<SpotifyClient<SecretServiceTokenStore>>,
     /// Buffer for the Client ID text input field.
     spotify_client_id_input: String,
+    update_state: UpdateState,
+    next_update_operation_id: u64,
     panel_diagnostics: Option<PanelDiagnosticSnapshot>,
     window_sizes: HashMap<Id, (f32, f32)>,
     mpris_diagnostic_state: Option<MprisDiagnosticState>,
@@ -310,6 +369,8 @@ impl Default for AppModel {
             spotify_like_track: None,
             spotify_client: None,
             spotify_client_id_input: String::new(),
+            update_state: UpdateState::Idle,
+            next_update_operation_id: 0,
             panel_diagnostics: None,
             window_sizes: HashMap::new(),
             mpris_diagnostic_state: None,
@@ -369,6 +430,22 @@ pub enum Message {
     },
     /// Spotify Web API: text input for Client ID field.
     SpotifyClientIdInput(String),
+    CheckForUpdates,
+    UpdateCheckDone {
+        operation_id: u64,
+        result: Result<(ReleaseInfo, InstallKind), CheckError>,
+    },
+    InstallUpdate,
+    UpdateInstallDone {
+        operation_id: u64,
+        result: Result<InstallOutcome, InstallError>,
+    },
+    OpenUpdateRelease,
+    OpenUpdateReleaseDone {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+        result: Result<(), InstallError>,
+    },
 }
 
 impl cosmic::Application for AppModel {
@@ -820,6 +897,140 @@ impl cosmic::Application for AppModel {
                         tracing::warn!(saved, %error, "Spotify library mutation failed");
                         self.spotify_error = Some(spotify_error_message(&error));
                         self.spotify_like = LikeState::Error;
+                    }
+                }
+            }
+            Message::CheckForUpdates => {
+                let Some(operation_id) =
+                    begin_check(&mut self.update_state, &mut self.next_update_operation_id)
+                else {
+                    return Task::none();
+                };
+                tracing::info!(operation_id, "update check started");
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(|| {
+                            update::check_latest_release()
+                                .map(|release| (release, update::current_install_kind()))
+                        })
+                        .await
+                        .unwrap_or(Err(CheckError::Network))
+                    },
+                    move |result| {
+                        cosmic::Action::App(Message::UpdateCheckDone {
+                            operation_id,
+                            result,
+                        })
+                    },
+                );
+            }
+            Message::UpdateCheckDone {
+                operation_id,
+                result,
+            } => {
+                match &result {
+                    Ok((release, install_kind)) => tracing::info!(
+                        operation_id,
+                        latest_version = %release.version,
+                        ?install_kind,
+                        "update check completed"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(operation_id, %error, "update check failed");
+                    }
+                }
+                let install_kind = result
+                    .as_ref()
+                    .map_or(InstallKind::Unsupported, |(_, install_kind)| *install_kind);
+                apply_check_result(
+                    &mut self.update_state,
+                    operation_id,
+                    result.map(|(release, _)| release),
+                    &update::installed_version(),
+                    install_kind,
+                );
+            }
+            Message::InstallUpdate => {
+                let Some((operation_id, release, install_kind)) =
+                    begin_install(&mut self.update_state, &mut self.next_update_operation_id)
+                else {
+                    return Task::none();
+                };
+                tracing::info!(
+                    operation_id,
+                    version = %release.version,
+                    ?install_kind,
+                    "update installation started"
+                );
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            update::install_release(install_kind, &release)
+                        })
+                        .await
+                        .unwrap_or(Err(InstallError::InstallerFailed))
+                    },
+                    move |result| {
+                        cosmic::Action::App(Message::UpdateInstallDone {
+                            operation_id,
+                            result,
+                        })
+                    },
+                );
+            }
+            Message::UpdateInstallDone {
+                operation_id,
+                result,
+            } => {
+                match &result {
+                    Ok(outcome) => tracing::info!(
+                        operation_id,
+                        ?outcome,
+                        "update installation action completed"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(operation_id, %error, "update installation failed");
+                    }
+                }
+                apply_install_result(&mut self.update_state, operation_id, result);
+            }
+            Message::OpenUpdateRelease => {
+                let Some((release, install_kind)) = self.update_state.release() else {
+                    return Task::none();
+                };
+                let release = release.clone();
+                let url = release.html_url.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || update::open_release(&url))
+                            .await
+                            .unwrap_or(Err(InstallError::OpenFailed))
+                    },
+                    move |result| {
+                        cosmic::Action::App(Message::OpenUpdateReleaseDone {
+                            release,
+                            install_kind,
+                            result,
+                        })
+                    },
+                );
+            }
+            Message::OpenUpdateReleaseDone {
+                release,
+                install_kind,
+                result,
+            } => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "failed to open update release page");
+                    if self
+                        .update_state
+                        .release()
+                        .is_some_and(|(current, _)| current.version == release.version)
+                    {
+                        self.update_state = UpdateState::InstallError {
+                            release,
+                            install_kind,
+                        };
                     }
                 }
             }
@@ -1453,7 +1664,104 @@ impl AppModel {
             section = section.push(widget::text::caption(error.clone()).wrapping(Wrapping::Word));
         }
 
-        section.into()
+        section
+            .push(space::vertical().height(Length::Fixed(18.0)))
+            .push(self.update_section())
+            .into()
+    }
+
+    fn update_section(&self) -> Element<'_, Message> {
+        let mut section = widget::column::with_capacity(10)
+            .spacing(6)
+            .push(widget::text::title4(fl!("updates-title")))
+            .push(widget::text::caption(format!(
+                "{} {}",
+                fl!("updates-installed-version"),
+                env!("CARGO_PKG_VERSION")
+            )));
+
+        let release = self.update_state.release().map(|(release, _)| release);
+        if let Some(release) = release {
+            section = section.push(widget::text::body(format!(
+                "{} {}",
+                fl!("updates-available-version"),
+                release.version
+            )));
+            if let Some(notes) = release.notes.as_deref() {
+                section = section
+                    .push(widget::text::caption(fl!("updates-release-notes")))
+                    .push(
+                        widget::text::body(update::summarize_notes(notes)).wrapping(Wrapping::Word),
+                    );
+            }
+        }
+
+        section = match &self.update_state {
+            UpdateState::Idle => section,
+            UpdateState::Checking { .. } => {
+                section.push(widget::text::body(fl!("updates-checking")))
+            }
+            UpdateState::UpToDate => section.push(widget::text::body(fl!("updates-up-to-date"))),
+            UpdateState::Available {
+                release,
+                install_kind,
+            } => {
+                let action = update::action_for_install(*install_kind, release);
+                let explanation = match action {
+                    InstallAction::InstallLocal => fl!("updates-local-explanation"),
+                    InstallAction::OpenPackageInstaller => fl!("updates-deb-explanation"),
+                    InstallAction::OpenRelease => fl!("updates-unsupported"),
+                };
+                section
+                    .push(widget::text::body(explanation).wrapping(Wrapping::Word))
+                    .push(update_action_button(action))
+            }
+            UpdateState::NetworkError => {
+                section.push(widget::text::body(fl!("updates-network-error")))
+            }
+            UpdateState::CheckError => section.push(widget::text::body(fl!("updates-check-error"))),
+            UpdateState::Installing { install_kind, .. } => {
+                let text = if *install_kind == InstallKind::Debian {
+                    fl!("updates-opening-installer")
+                } else {
+                    fl!("updates-installing")
+                };
+                section.push(widget::text::body(text))
+            }
+            UpdateState::Installed(InstallOutcome::LocalInstalled) => {
+                section.push(widget::text::body(fl!("updates-installed")))
+            }
+            UpdateState::Installed(InstallOutcome::PackageInstallerOpened) => {
+                section.push(widget::text::body(fl!("updates-installer-opened")))
+            }
+            UpdateState::InstallError {
+                release,
+                install_kind,
+            } => {
+                let action = update::action_for_install(*install_kind, release);
+                let section = section
+                    .push(widget::text::body(fl!("updates-install-error")))
+                    .push(update_action_button(action));
+                if action == InstallAction::OpenRelease {
+                    section
+                } else {
+                    section.push(
+                        widget::button::standard(fl!("updates-open-release"))
+                            .on_press(Message::OpenUpdateRelease),
+                    )
+                }
+            }
+            UpdateState::Development { .. } => section
+                .push(widget::text::body(fl!("updates-development")))
+                .push(
+                    widget::button::standard(fl!("updates-open-release"))
+                        .on_press(Message::OpenUpdateRelease),
+                ),
+        };
+
+        let check_button = widget::button::standard(fl!("updates-check"))
+            .on_press_maybe((!self.update_state.is_busy()).then_some(Message::CheckForUpdates));
+        section.push(check_button).into()
     }
 
     /// Build the like button for the current track, if applicable.
@@ -1508,6 +1816,117 @@ fn popup_page_body<'a>(page: PopupPage, content: Element<'a, Message>) -> Elemen
     } else {
         widget::container(content).height(Length::Fill).into()
     }
+}
+
+fn update_action_button(action: InstallAction) -> Element<'static, Message> {
+    match action {
+        InstallAction::InstallLocal => widget::button::suggested(fl!("updates-install"))
+            .on_press(Message::InstallUpdate)
+            .into(),
+        InstallAction::OpenPackageInstaller => {
+            widget::button::suggested(fl!("updates-open-installer"))
+                .on_press(Message::InstallUpdate)
+                .into()
+        }
+        InstallAction::OpenRelease => widget::button::standard(fl!("updates-open-release"))
+            .on_press(Message::OpenUpdateRelease)
+            .into(),
+    }
+}
+
+fn begin_check(state: &mut UpdateState, next_operation_id: &mut u64) -> Option<u64> {
+    if state.is_busy() {
+        return None;
+    }
+    *next_operation_id = next_operation_id.wrapping_add(1);
+    let operation_id = *next_operation_id;
+    *state = UpdateState::Checking { operation_id };
+    Some(operation_id)
+}
+
+fn apply_check_result(
+    state: &mut UpdateState,
+    operation_id: u64,
+    result: Result<ReleaseInfo, CheckError>,
+    installed_version: &semver::Version,
+    install_kind: InstallKind,
+) {
+    if !matches!(
+        state,
+        UpdateState::Checking {
+            operation_id: current
+        } if *current == operation_id
+    ) {
+        tracing::debug!(operation_id, "stale update check result ignored");
+        return;
+    }
+
+    *state = match result {
+        Ok(release) if !update::release_is_newer(installed_version, &release.version) => {
+            UpdateState::UpToDate
+        }
+        Ok(release) if install_kind == InstallKind::Development => {
+            UpdateState::Development { release }
+        }
+        Ok(release) => UpdateState::Available {
+            release,
+            install_kind,
+        },
+        Err(CheckError::Network) => UpdateState::NetworkError,
+        Err(CheckError::InvalidRelease) => UpdateState::CheckError,
+    };
+}
+
+fn begin_install(
+    state: &mut UpdateState,
+    next_operation_id: &mut u64,
+) -> Option<(u64, ReleaseInfo, InstallKind)> {
+    let (release, install_kind) = match state {
+        UpdateState::Available {
+            release,
+            install_kind,
+        }
+        | UpdateState::InstallError {
+            release,
+            install_kind,
+        } if update::action_for_install(*install_kind, release) != InstallAction::OpenRelease => {
+            (release.clone(), *install_kind)
+        }
+        _ => return None,
+    };
+    *next_operation_id = next_operation_id.wrapping_add(1);
+    let operation_id = *next_operation_id;
+    *state = UpdateState::Installing {
+        operation_id,
+        release: release.clone(),
+        install_kind,
+    };
+    Some((operation_id, release, install_kind))
+}
+
+fn apply_install_result(
+    state: &mut UpdateState,
+    operation_id: u64,
+    result: Result<InstallOutcome, InstallError>,
+) {
+    let (release, install_kind) = match state {
+        UpdateState::Installing {
+            operation_id: current,
+            release,
+            install_kind,
+        } if *current == operation_id => (release.clone(), *install_kind),
+        _ => {
+            tracing::debug!(operation_id, "stale update installation result ignored");
+            return;
+        }
+    };
+    *state = match result {
+        Ok(outcome) => UpdateState::Installed(outcome),
+        Err(_) => UpdateState::InstallError {
+            release,
+            install_kind,
+        },
+    };
 }
 
 /// True only if an asynchronous library result still belongs to the track
@@ -1641,12 +2060,106 @@ mod tests {
     use super::{
         AppModel, Message,
         LikeIcon, LikeState, MprisDiagnosticState, PanelDiagnosticSnapshot, diagnostics_changed,
-        is_popup_id, like_button_presentation, mpris_transition_changed,
-        result_matches_current_track, should_log_resize, PopupNavigation, PopupPage,
+        is_popup_id, like_button_presentation, mpris_transition_changed, PopupNavigation,
+        PopupPage, UpdateState, apply_check_result, apply_install_result, begin_check,
+        begin_install, result_matches_current_track, should_log_resize,
     };
     use crate::mpris::MprisFailureKind;
+    use crate::update::{CheckError, InstallKind, InstallOutcome, ReleaseInfo};
     use cosmic::Application;
     use cosmic::iced::window::Id;
+    use semver::Version;
+
+    fn update_release() -> ReleaseInfo {
+        ReleaseInfo {
+            version: Version::new(0, 4, 0),
+            tag: "v0.4.0".to_string(),
+            notes: Some("Notes".to_string()),
+            html_url: "https://github.com/brunocasarotti/cosmictify/releases/tag/v0.4.0"
+                .to_string(),
+            deb_url: None,
+        }
+    }
+
+    #[test]
+    fn busy_update_state_rejects_duplicate_actions() {
+        let mut state = UpdateState::Idle;
+        let mut next_operation_id = 0;
+        let first = begin_check(&mut state, &mut next_operation_id);
+        let duplicate = begin_check(&mut state, &mut next_operation_id);
+
+        assert_eq!(first, Some(1));
+        assert_eq!(duplicate, None);
+        assert!(state.is_busy());
+
+        state = UpdateState::Available {
+            release: update_release(),
+            install_kind: InstallKind::Local,
+        };
+        let install = begin_install(&mut state, &mut next_operation_id);
+        let duplicate_install = begin_install(&mut state, &mut next_operation_id);
+        assert_eq!(install.map(|(id, _, _)| id), Some(2));
+        assert_eq!(duplicate_install, None);
+    }
+
+    #[test]
+    fn stale_update_results_do_not_replace_current_state() {
+        let mut state = UpdateState::Checking { operation_id: 2 };
+        apply_check_result(
+            &mut state,
+            1,
+            Ok(update_release()),
+            &Version::new(0, 3, 0),
+            InstallKind::Local,
+        );
+        assert!(matches!(state, UpdateState::Checking { operation_id: 2 }));
+
+        apply_check_result(
+            &mut state,
+            2,
+            Err(CheckError::Network),
+            &Version::new(0, 3, 0),
+            InstallKind::Local,
+        );
+        assert!(matches!(state, UpdateState::NetworkError));
+
+        state = UpdateState::Installing {
+            operation_id: 4,
+            release: update_release(),
+            install_kind: InstallKind::Local,
+        };
+        apply_install_result(&mut state, 3, Ok(InstallOutcome::LocalInstalled));
+        assert!(matches!(
+            state,
+            UpdateState::Installing {
+                operation_id: 4,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_result_selects_user_facing_state() {
+        let mut state = UpdateState::Checking { operation_id: 1 };
+        apply_check_result(
+            &mut state,
+            1,
+            Ok(update_release()),
+            &Version::new(0, 4, 0),
+            InstallKind::Local,
+        );
+        assert!(matches!(state, UpdateState::UpToDate));
+
+        state = UpdateState::Checking { operation_id: 2 };
+        apply_check_result(
+            &mut state,
+            2,
+            Ok(update_release()),
+            &Version::new(0, 3, 0),
+            InstallKind::Development,
+        );
+        assert!(matches!(state, UpdateState::Development { .. }));
+    }
 
     #[test]
     fn library_result_only_applies_to_the_current_track() {

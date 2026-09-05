@@ -9,6 +9,7 @@ mod marquee;
 mod mpris;
 mod opacity;
 mod spotify;
+mod update;
 
 fn main() -> cosmic::iced::Result {
     match logging::init() {

@@ -6,7 +6,7 @@ use crate::mpris::{
     self, MprisCommand, MprisFailure, MprisFailureKind, MprisPollOutcome, TrackSnapshot,
     format_duration,
 };
-use crate::opacity::{opaque_application_style, opaque_popup_style};
+use crate::opacity::opaque_popup_style;
 use crate::spotify::{
     self, KeyringError, LoopbackError, OAuthState, SecretServiceTokenStore, SpotifyApiError,
     SpotifyClient, TokenStore,
@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
 /// Fast tick for smooth marquee + progress bar.
 const TICK_INTERVAL: Duration = Duration::from_millis(33);
-const POPUP_ART: u16 = 128;
+const POPUP_ART: u16 = 180;
 const POPUP_WIDTH: f32 = 340.0;
 const POPUP_SURFACE_WIDTH: u32 = 360;
 // Minimum viewport that keeps the complete player (including like/error states)
@@ -396,6 +396,7 @@ pub enum Message {
     Next,
     Previous,
     Seek(f64),
+    #[allow(dead_code)]
     Volume(f64),
     OpenInSpotify,
     ArtLoaded {
@@ -553,11 +554,7 @@ impl cosmic::Application for AppModel {
     }
 
     fn view_window(&self, _id: Id) -> Element<'_, Self::Message> {
-        // Keep the popup's complete drawable area solid, including empty
-        // space around either page while its contents change size.
-        widget::container(self.view_popup())
-            .style(opaque_popup_style)
-            .into()
+        self.view_popup()
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -1038,14 +1035,6 @@ impl cosmic::Application for AppModel {
         Task::none()
     }
 
-    fn style(&self) -> Option<cosmic::iced::theme::Style> {
-        // Applet surfaces are created with alpha support so rounded popup
-        // corners can be composited by Wayland. Clear the drawable area with
-        // the solid theme background instead of libcosmic's transparent
-        // applet clear color; this also prevents a transparent frame while
-        // switching between the player and settings pages.
-        Some(opaque_application_style())
-    }
 }
 
 impl AppModel {
@@ -1355,7 +1344,8 @@ impl AppModel {
             // `popup_container` autosizes to its child. A fixed child height is
             // therefore required; positioner limits alone do not stop the
             // surface from shrinking to the current page's content.
-            .height(Length::Fixed(POPUP_HEIGHT));
+            .height(Length::Fixed(POPUP_HEIGHT))
+            .style(opaque_popup_style);
 
         self.core.applet.popup_container(viewport).into()
     }
@@ -1368,8 +1358,13 @@ impl AppModel {
 
         let header: Element<'_, Message> = widget::row::with_capacity(3)
             .align_y(Vertical::Center)
-            .push(widget::text::title4(fl!("app-title")))
-            .push(space::horizontal())
+            .width(Length::Fill)
+            .push(widget::container(space::horizontal()).width(Length::Fixed(32.0)))
+            .push(
+                widget::text::title4(fl!("app-title"))
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center),
+            )
             .push(gear)
             .into();
 
@@ -1378,6 +1373,8 @@ impl AppModel {
         } else {
             let mut offline = widget::column::with_capacity(4)
                 .spacing(8)
+                .width(Length::Fill)
+                .align_x(Horizontal::Center)
                 .push(widget::text::title4(fl!("offline")))
                 .push(widget::text::body(fl!("nothing-playing")).wrapping(Wrapping::Word));
 
@@ -1427,14 +1424,7 @@ impl AppModel {
         let art_size = f32::from(art_px);
 
         let art: Element<'_, Message> = if let Some(handle) = &self.album_art {
-            widget::container(
-                widget::image(handle.clone())
-                    .width(Length::Fixed(art_size))
-                    .height(Length::Fixed(art_size)),
-            )
-            .width(Length::Fixed(art_size))
-            .height(Length::Fixed(art_size))
-            .into()
+            rounded_cover(handle.clone(), art_size)
         } else {
             widget::icon::from_name("multimedia-player-symbolic")
                 .size(art_px)
@@ -1469,22 +1459,35 @@ impl AppModel {
     }
 
     fn popup_playing(&self) -> Element<'_, Message> {
-        let art: Element<'_, Message> = if let Some(handle) = &self.album_art {
-            widget::image(handle.clone())
-                .width(Length::Fixed(f32::from(POPUP_ART)))
-                .height(Length::Fixed(f32::from(POPUP_ART)))
+        let art_size = f32::from(POPUP_ART);
+        let art_inner: Element<'_, Message> = if let Some(handle) = &self.album_art {
+            rounded_cover(handle.clone(), art_size)
+        } else {
+            widget::icon::from_name("multimedia-player-symbolic")
+                .size(64)
+                .icon()
+                .into()
+        };
+        let art_cover: Element<'_, Message> = widget::mouse_area(art_inner)
+            .on_press(Message::OpenInSpotify)
+            .into();
+
+        let art: Element<'_, Message> = if let Some(like_button) = self.like_button() {
+            let overlay = widget::container(like_button)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Right)
+                .align_y(Vertical::Bottom)
+                .padding(2);
+            cosmic::iced::widget::Stack::with_capacity(2)
+                .width(Length::Fixed(art_size))
+                .height(Length::Fixed(art_size))
+                .clip(true)
+                .push(art_cover)
+                .push(overlay)
                 .into()
         } else {
-            widget::container(
-                widget::icon::from_name("multimedia-player-symbolic")
-                    .size(64)
-                    .icon(),
-            )
-            .width(Length::Fixed(f32::from(POPUP_ART)))
-            .height(Length::Fixed(f32::from(POPUP_ART)))
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .into()
+            art_cover
         };
 
         let title_text = if self.track.title.is_empty() {
@@ -1497,35 +1500,17 @@ impl AppModel {
         } else {
             self.track.artist.as_str()
         };
-        let album_text = self.track.album.as_str();
-
-        let meta: Element<'_, Message> = widget::column::with_capacity(3)
-            .spacing(4)
-            .push(widget::text::title4(title_text).wrapping(Wrapping::Word))
-            .push(widget::text::body(artist_text).wrapping(Wrapping::Word))
-            .push(widget::text::caption(album_text).wrapping(Wrapping::Word))
-            .width(Length::Fill)
-            .into();
-
-        let header: Element<'_, Message> = widget::row::with_capacity(2)
-            .spacing(12)
-            .align_y(Vertical::Center)
-            .push(art)
-            .push(meta)
-            .into();
 
         let pos = self.estimated_position();
-        let pos_label = format_duration(pos);
-        let len_label = self.track.length_label();
         let progress = self.estimated_progress();
-
-        let seek = widget::slider(0.0..=1.0, progress, Message::Seek).step(0.001);
-
-        let time_row: Element<'_, Message> = widget::row::with_capacity(3)
-            .push(widget::text::caption(pos_label))
-            .push(space::horizontal())
-            .push(widget::text::caption(len_label))
-            .into();
+        let seek = widget::slider(0.0..=1.0, progress, Message::Seek)
+            .step(0.001)
+            .width(Length::Fill);
+        let time_label = format!(
+            "{} / {}",
+            format_duration(pos),
+            self.track.length_label()
+        );
 
         let play_icon = if self.track.status.is_playing() {
             "media-playback-pause-symbolic"
@@ -1533,10 +1518,9 @@ impl AppModel {
             "media-playback-start-symbolic"
         };
 
-        let mut controls = widget::row::with_capacity(6)
-            .spacing(8)
+        let controls: Element<'_, Message> = widget::row::with_capacity(3)
+            .spacing(16)
             .align_y(Vertical::Center)
-            .push(space::horizontal())
             .push(
                 widget::button::icon(widget::icon::from_name("media-skip-backward-symbolic"))
                     .on_press_maybe(self.track.can_go_previous.then_some(Message::Previous)),
@@ -1548,44 +1532,40 @@ impl AppModel {
             .push(
                 widget::button::icon(widget::icon::from_name("media-skip-forward-symbolic"))
                     .on_press_maybe(self.track.can_go_next.then_some(Message::Next)),
-            );
-
-        if let Some(like_button) = self.like_button() {
-            controls = controls.push(like_button);
-        }
-
-        let controls: Element<'_, Message> = controls.push(space::horizontal()).into();
-
-        let volume: Element<'_, Message> = widget::row::with_capacity(2)
-            .spacing(8)
-            .align_y(Vertical::Center)
-            .push(
-                widget::icon::from_name("audio-volume-medium-symbolic")
-                    .size(16)
-                    .icon(),
-            )
-            .push(
-                widget::slider(0.0..=1.0, self.track.volume, Message::Volume)
-                    .step(0.01)
-                    .width(Length::Fill),
             )
             .into();
 
-        let mut player = widget::column::with_capacity(6)
-            .spacing(10)
-            .push(header)
-            .push(time_row)
+        let mut player = widget::column::with_capacity(7)
+            .spacing(12)
+            .width(Length::Fill)
+            .align_x(Horizontal::Center)
+            .push(art)
+            .push(
+                widget::text::title4(title_text)
+                    .wrapping(Wrapping::Word)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center),
+            )
+            .push(
+                widget::text::body(artist_text)
+                    .wrapping(Wrapping::Word)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center),
+            )
             .push(seek)
-            .push(controls)
-            .push(volume);
+            .push(widget::text::caption(time_label))
+            .push(controls);
 
         if let Some(error) = &self.spotify_error {
-            player = player.push(widget::text::caption(error.clone()).wrapping(Wrapping::Word));
+            player = player.push(
+                widget::text::caption(error.clone())
+                    .wrapping(Wrapping::Word)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center),
+            );
         }
 
-        player
-            .push(widget::button::standard(fl!("open-spotify")).on_press(Message::OpenInSpotify))
-            .into()
+        player.into()
     }
 
     /// Build the body of the Spotify Settings page.
@@ -1776,33 +1756,43 @@ impl AppModel {
 
         let presentation = like_button_presentation(self.spotify_like)?;
         let icon = match presentation.icon {
-            LikeIcon::Outline => widget::icon::from_svg_bytes(
-                &include_bytes!("../resources/icons/heart-outline-symbolic.svg")[..],
+            LikeIcon::Outline => widget::icon::icon(
+                widget::icon::from_svg_bytes(
+                    &include_bytes!("../resources/icons/heart-outline-symbolic.svg")[..],
+                )
+                .symbolic(true),
             )
-            .symbolic(true),
-            LikeIcon::Filled => widget::icon::from_svg_bytes(
-                &include_bytes!("../resources/icons/heart-filled-symbolic.svg")[..],
+            .size(14),
+            LikeIcon::Filled => widget::icon::icon(
+                widget::icon::from_svg_bytes(
+                    &include_bytes!("../resources/icons/heart-filled-symbolic.svg")[..],
+                )
+                .symbolic(true),
             )
-            .symbolic(true),
+            .size(14),
             LikeIcon::Loading => widget::icon::from_name("view-refresh-symbolic")
-                .size(20)
-                .handle(),
+                .size(14)
+                .symbolic(true)
+                .icon(),
             LikeIcon::Error => widget::icon::from_name("dialog-warning-symbolic")
-                .size(20)
-                .handle(),
+                .size(14)
+                .symbolic(true)
+                .icon(),
         };
         let label = localized_like_label(presentation.label);
+        let badge = widget::container(icon)
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(like_on_art_style);
+        let mut hit = widget::mouse_area(badge);
+        if presentation.enabled {
+            hit = hit.on_press(Message::SpotifyLikeToggle);
+        }
 
         Some(
-            widget::button::icon(icon)
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(40.0))
-                .padding(10)
-                .icon_size(20)
-                .selected(presentation.selected)
-                .name(label.clone())
-                .tooltip(label)
-                .on_press_maybe(presentation.enabled.then_some(Message::SpotifyLikeToggle))
+            widget::tooltip::tooltip(hit, widget::text::caption(label), widget::tooltip::Position::Top)
                 .into(),
         )
     }
@@ -1815,6 +1805,29 @@ fn popup_page_body<'a>(page: PopupPage, content: Element<'a, Message>) -> Elemen
             .into()
     } else {
         widget::container(content).height(Length::Fill).into()
+    }
+}
+
+fn rounded_cover(handle: Handle, size: f32) -> Element<'static, Message> {
+    let radius = (size * 0.14).clamp(3.0, 16.0);
+    widget::image(handle)
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .border_radius(radius)
+        .into()
+}
+
+fn like_on_art_style(_theme: &cosmic::Theme) -> widget::container::Style {
+    widget::container::Style {
+        background: Some(cosmic::iced::Background::Color(cosmic::iced::Color::from_rgba(
+            0.0, 0.0, 0.0, 0.7,
+        ))),
+        border: cosmic::iced::Border {
+            radius: 11.0.into(),
+            width: 0.0,
+            color: cosmic::iced::Color::TRANSPARENT,
+        },
+        ..widget::container::Style::default()
     }
 }
 

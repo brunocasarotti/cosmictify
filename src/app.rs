@@ -3,8 +3,8 @@
 use crate::config::Config;
 use crate::marquee::Marquee;
 use crate::mpris::{
-    self, format_duration, MprisCommand, MprisFailure, MprisFailureKind, MprisPollOutcome,
-    TrackSnapshot,
+    self, MprisCommand, MprisFailure, MprisFailureKind, MprisPollOutcome, TrackSnapshot,
+    format_duration,
 };
 use crate::opacity::{opaque_application_style, opaque_popup_style};
 use crate::spotify::{
@@ -19,7 +19,7 @@ use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_p
 use cosmic::iced::widget::image::Handle;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::window::Id;
-use cosmic::iced::{self, event, time, window, Length, Limits, Subscription};
+use cosmic::iced::{self, Length, Limits, Subscription, event, time, window};
 use cosmic::prelude::*;
 use cosmic::widget::{self, space};
 use std::collections::HashMap;
@@ -182,7 +182,7 @@ enum AuthState {
 }
 
 /// Like state for the current track.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LikeState {
     /// No track ID available, or user not authenticated.
     Unavailable,
@@ -196,6 +196,69 @@ enum LikeState {
     Mutating,
     /// The last operation failed.
     Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LikeIcon {
+    Outline,
+    Filled,
+    Loading,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LikeButtonPresentation {
+    icon: LikeIcon,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+}
+
+fn like_button_presentation(state: LikeState) -> Option<LikeButtonPresentation> {
+    Some(match state {
+        LikeState::Saved => LikeButtonPresentation {
+            icon: LikeIcon::Filled,
+            label: "spotify-like-remove",
+            selected: true,
+            enabled: true,
+        },
+        LikeState::Unsaved => LikeButtonPresentation {
+            icon: LikeIcon::Outline,
+            label: "spotify-like-add",
+            selected: false,
+            enabled: true,
+        },
+        LikeState::Loading => LikeButtonPresentation {
+            icon: LikeIcon::Loading,
+            label: "spotify-like-loading",
+            selected: false,
+            enabled: false,
+        },
+        LikeState::Mutating => LikeButtonPresentation {
+            icon: LikeIcon::Loading,
+            label: "spotify-like-updating",
+            selected: false,
+            enabled: false,
+        },
+        LikeState::Error => LikeButtonPresentation {
+            icon: LikeIcon::Error,
+            label: "spotify-like-error",
+            selected: false,
+            enabled: true,
+        },
+        LikeState::Unavailable => return None,
+    })
+}
+
+fn localized_like_label(key: &str) -> String {
+    match key {
+        "spotify-like-add" => fl!("spotify-like-add"),
+        "spotify-like-remove" => fl!("spotify-like-remove"),
+        "spotify-like-loading" => fl!("spotify-like-loading"),
+        "spotify-like-updating" => fl!("spotify-like-updating"),
+        "spotify-like-error" => fl!("spotify-like-error"),
+        _ => unreachable!("unknown like button localization key"),
+    }
 }
 
 pub struct AppModel {
@@ -1259,7 +1322,7 @@ impl AppModel {
             "media-playback-start-symbolic"
         };
 
-        let controls: Element<'_, Message> = widget::row::with_capacity(5)
+        let mut controls = widget::row::with_capacity(6)
             .spacing(8)
             .align_y(Vertical::Center)
             .push(space::horizontal())
@@ -1274,9 +1337,13 @@ impl AppModel {
             .push(
                 widget::button::icon(widget::icon::from_name("media-skip-forward-symbolic"))
                     .on_press_maybe(self.track.can_go_next.then_some(Message::Next)),
-            )
-            .push(space::horizontal())
-            .into();
+            );
+
+        if let Some(like_button) = self.like_button() {
+            controls = controls.push(like_button);
+        }
+
+        let controls: Element<'_, Message> = controls.push(space::horizontal()).into();
 
         let volume: Element<'_, Message> = widget::row::with_capacity(2)
             .spacing(8)
@@ -1293,20 +1360,13 @@ impl AppModel {
             )
             .into();
 
-        // --- Like button ---
-        let like_btn: Option<Element<'_, Message>> = self.like_button();
-
-        let mut player = widget::column::with_capacity(7)
+        let mut player = widget::column::with_capacity(6)
             .spacing(10)
             .push(header)
             .push(time_row)
             .push(seek)
             .push(controls)
             .push(volume);
-
-        if let Some(btn) = like_btn {
-            player = player.push(btn);
-        }
 
         if let Some(error) = &self.spotify_error {
             player = player.push(widget::text::caption(error.clone()).wrapping(Wrapping::Word));
@@ -1406,22 +1466,37 @@ impl AppModel {
             return None;
         }
 
-        let (heart_text, enabled) = match self.spotify_like {
-            LikeState::Saved => ("\u{2665}", true),
-            LikeState::Unsaved => ("\u{2661}", true),
-            LikeState::Loading | LikeState::Mutating => ("…", false),
-            LikeState::Error => ("⚠", true),
-            LikeState::Unavailable => return None,
+        let presentation = like_button_presentation(self.spotify_like)?;
+        let icon = match presentation.icon {
+            LikeIcon::Outline => widget::icon::from_svg_bytes(
+                &include_bytes!("../resources/icons/heart-outline-symbolic.svg")[..],
+            )
+            .symbolic(true),
+            LikeIcon::Filled => widget::icon::from_svg_bytes(
+                &include_bytes!("../resources/icons/heart-filled-symbolic.svg")[..],
+            )
+            .symbolic(true),
+            LikeIcon::Loading => widget::icon::from_name("view-refresh-symbolic")
+                .size(20)
+                .handle(),
+            LikeIcon::Error => widget::icon::from_name("dialog-warning-symbolic")
+                .size(20)
+                .handle(),
         };
+        let label = localized_like_label(presentation.label);
 
-        let heart = widget::text::body(heart_text).size(20);
-        let btn = if enabled {
-            widget::button::custom(heart).on_press(Message::SpotifyLikeToggle)
-        } else {
-            widget::button::custom(heart)
-        };
-
-        Some(btn.into())
+        Some(
+            widget::button::icon(icon)
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(40.0))
+                .padding(10)
+                .icon_size(20)
+                .selected(presentation.selected)
+                .name(label.clone())
+                .tooltip(label)
+                .on_press_maybe(presentation.enabled.then_some(Message::SpotifyLikeToggle))
+                .into(),
+        )
     }
 }
 
@@ -1565,9 +1640,9 @@ fn run_oauth_flow(client_id: &str) -> Result<(), SpotifyApiError> {
 mod tests {
     use super::{
         AppModel, Message,
-        diagnostics_changed, is_popup_id, mpris_transition_changed, result_matches_current_track,
-        should_log_resize, MprisDiagnosticState, PanelDiagnosticSnapshot, PopupNavigation,
-        PopupPage,
+        LikeIcon, LikeState, MprisDiagnosticState, PanelDiagnosticSnapshot, diagnostics_changed,
+        is_popup_id, like_button_presentation, mpris_transition_changed,
+        result_matches_current_track, should_log_resize, PopupNavigation, PopupPage,
     };
     use crate::mpris::MprisFailureKind;
     use cosmic::Application;
@@ -1578,6 +1653,38 @@ mod tests {
         assert!(result_matches_current_track(Some("current"), "current"));
         assert!(!result_matches_current_track(Some("current"), "stale"));
         assert!(!result_matches_current_track(None, "stale"));
+    }
+
+    #[test]
+    fn like_button_states_are_distinct_and_accessibly_named() {
+        let unsaved = like_button_presentation(LikeState::Unsaved).unwrap();
+        assert_eq!(unsaved.icon, LikeIcon::Outline);
+        assert!(!unsaved.selected);
+        assert!(unsaved.enabled);
+        assert_eq!(unsaved.label, "spotify-like-add");
+
+        let saved = like_button_presentation(LikeState::Saved).unwrap();
+        assert_eq!(saved.icon, LikeIcon::Filled);
+        assert!(saved.selected);
+        assert!(saved.enabled);
+        assert_eq!(saved.label, "spotify-like-remove");
+
+        let loading = like_button_presentation(LikeState::Loading).unwrap();
+        assert_eq!(loading.icon, LikeIcon::Loading);
+        assert!(!loading.enabled);
+        assert_eq!(loading.label, "spotify-like-loading");
+
+        let mutating = like_button_presentation(LikeState::Mutating).unwrap();
+        assert_eq!(mutating.icon, LikeIcon::Loading);
+        assert!(!mutating.enabled);
+        assert_eq!(mutating.label, "spotify-like-updating");
+
+        let error = like_button_presentation(LikeState::Error).unwrap();
+        assert_eq!(error.icon, LikeIcon::Error);
+        assert!(error.enabled);
+        assert_eq!(error.label, "spotify-like-error");
+
+        assert!(like_button_presentation(LikeState::Unavailable).is_none());
     }
 
     #[test]

@@ -32,6 +32,7 @@ spotify-disconnect = Disconnect
 spotify-like-add = Save to Library
 spotify-like-remove = Remove from Library
 spotify-like-loading = Checking…
+spotify-like-updating = Updating library…
 spotify-like-error = Could not update library
 spotify-error-auth = Authorization failed
 spotify-error-keyring = Could not access system keyring

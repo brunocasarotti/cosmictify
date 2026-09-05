@@ -29,6 +29,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(750);
 const TICK_INTERVAL: Duration = Duration::from_millis(33);
 const POPUP_ART: u16 = 128;
 const POPUP_WIDTH: f32 = 340.0;
+const POPUP_SURFACE_WIDTH: u32 = 360;
 const POPUP_HEIGHT: f32 = 420.0;
 const PANEL_PROGRESS_WIDTH: f32 = crate::marquee::VIEWPORT_WIDTH;
 
@@ -450,8 +451,8 @@ impl cosmic::Application for AppModel {
                     tracing::info!(
                         popup_id = ?new_id,
                         parent_id = ?self.core.main_window_id(),
-                        min_width = 320.0,
-                        max_width = 380.0,
+                        min_width = POPUP_SURFACE_WIDTH,
+                        max_width = POPUP_SURFACE_WIDTH,
                         min_height = POPUP_HEIGHT,
                         max_height = POPUP_HEIGHT,
                         "popup open requested"
@@ -459,15 +460,15 @@ impl cosmic::Application for AppModel {
                     let mut popup_settings = self.core.applet.get_popup_settings(
                         self.core.main_window_id().unwrap(),
                         new_id,
-                        None,
+                        Some((POPUP_SURFACE_WIDTH, POPUP_HEIGHT as u32)),
                         None,
                         None,
                     );
                     // Both pages share one stable viewport; their bodies scroll
                     // instead of changing the popup's size.
                     popup_settings.positioner.size_limits = Limits::NONE
-                        .max_width(380.0)
-                        .min_width(320.0)
+                        .min_width(POPUP_SURFACE_WIDTH as f32)
+                        .max_width(POPUP_SURFACE_WIDTH as f32)
                         .min_height(POPUP_HEIGHT)
                         .max_height(POPUP_HEIGHT);
                     get_popup(popup_settings)
@@ -1059,7 +1060,10 @@ impl AppModel {
         let viewport = widget::container(page)
             .padding(12)
             .width(Length::Fixed(POPUP_WIDTH))
-            .height(Length::Fill);
+            // `popup_container` autosizes to its child. A fixed child height is
+            // therefore required; positioner limits alone do not stop the
+            // surface from shrinking to the current page's content.
+            .height(Length::Fixed(POPUP_HEIGHT));
 
         self.core.applet.popup_container(viewport).into()
     }
@@ -1529,11 +1533,13 @@ fn run_oauth_flow(client_id: &str) -> Result<(), SpotifyApiError> {
 #[cfg(test)]
 mod tests {
     use super::{
+        AppModel, Message,
         diagnostics_changed, is_popup_id, mpris_transition_changed, result_matches_current_track,
         should_log_resize, MprisDiagnosticState, PanelDiagnosticSnapshot, PopupNavigation,
         PopupPage,
     };
     use crate::mpris::MprisFailureKind;
+    use cosmic::Application;
     use cosmic::iced::window::Id;
 
     #[test]
@@ -1572,6 +1578,29 @@ mod tests {
         navigation.open_settings();
         navigation.reset();
         assert_eq!(navigation.pages, vec![PopupPage::Player]);
+    }
+
+    #[test]
+    fn popup_navigation_preserves_settings_state() {
+        let client_id = "e117d2b248334356b28cdf56be6eba18";
+        let mut app = AppModel::default();
+        app.config.spotify_client_id = client_id.to_string();
+        app.spotify_client_id_input = client_id.to_string();
+
+        for _ in 0..8 {
+            drop(app.update(Message::OpenSpotifySettings));
+            drop(app.update(Message::PopupBack));
+        }
+        // Closing and reopening the popup resets only navigation state.
+        let popup = Id::unique();
+        app.popup = Some(popup);
+        drop(app.update(Message::OpenSpotifySettings));
+        drop(app.update(Message::PopupClosed(popup)));
+
+        assert_eq!(app.popup_navigation.current(), PopupPage::Player);
+        assert_eq!(app.popup, None);
+        assert_eq!(app.config.spotify_client_id, client_id);
+        assert_eq!(app.spotify_client_id_input, client_id);
     }
 
     #[test]

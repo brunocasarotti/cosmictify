@@ -30,13 +30,21 @@ const TICK_INTERVAL: Duration = Duration::from_millis(33);
 const POPUP_ART: u16 = 128;
 const POPUP_WIDTH: f32 = 340.0;
 const POPUP_SURFACE_WIDTH: u32 = 360;
-const POPUP_HEIGHT: f32 = 420.0;
+// Minimum viewport that keeps the complete player (including like/error states)
+// visible without making the main page scrollable.
+const POPUP_HEIGHT: f32 = 520.0;
 const PANEL_PROGRESS_WIDTH: f32 = crate::marquee::VIEWPORT_WIDTH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopupPage {
     Player,
     SpotifySettings,
+}
+
+impl PopupPage {
+    fn allows_vertical_scroll(self) -> bool {
+        matches!(self, Self::SpotifySettings)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -464,8 +472,8 @@ impl cosmic::Application for AppModel {
                         None,
                         None,
                     );
-                    // Both pages share one stable viewport; their bodies scroll
-                    // instead of changing the popup's size.
+                    // Both pages share one stable viewport. Only Settings may
+                    // scroll; the player fits this minimum height in full.
                     popup_settings.positioner.size_limits = Limits::NONE
                         .min_width(POPUP_SURFACE_WIDTH as f32)
                         .max_width(POPUP_SURFACE_WIDTH as f32)
@@ -1101,7 +1109,7 @@ impl AppModel {
         widget::column::with_capacity(2)
             .spacing(12)
             .push(header)
-            .push(widget::scrollable::vertical(body).height(Length::Fill))
+            .push(popup_page_body(PopupPage::Player, body))
             .height(Length::Fill)
             .into()
     }
@@ -1121,7 +1129,10 @@ impl AppModel {
         widget::column::with_capacity(2)
             .spacing(12)
             .push(header)
-            .push(widget::scrollable::vertical(self.spotify_setup_section()).height(Length::Fill))
+            .push(popup_page_body(
+                PopupPage::SpotifySettings,
+                self.spotify_setup_section(),
+            ))
             .height(Length::Fill)
             .into()
     }
@@ -1404,6 +1415,16 @@ impl AppModel {
     }
 }
 
+fn popup_page_body<'a>(page: PopupPage, content: Element<'a, Message>) -> Element<'a, Message> {
+    if page.allows_vertical_scroll() {
+        widget::scrollable::vertical(content)
+            .height(Length::Fill)
+            .into()
+    } else {
+        widget::container(content).height(Length::Fill).into()
+    }
+}
+
 /// True only if an asynchronous library result still belongs to the track
 /// currently displayed by the popup.
 fn result_matches_current_track(current_track_id: Option<&str>, result_track_id: &str) -> bool {
@@ -1578,6 +1599,12 @@ mod tests {
         navigation.open_settings();
         navigation.reset();
         assert_eq!(navigation.pages, vec![PopupPage::Player]);
+    }
+
+    #[test]
+    fn only_settings_page_allows_vertical_scroll() {
+        assert!(!PopupPage::Player.allows_vertical_scroll());
+        assert!(PopupPage::SpotifySettings.allows_vertical_scroll());
     }
 
     #[test]

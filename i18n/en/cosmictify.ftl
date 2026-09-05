@@ -13,7 +13,10 @@ open-spotify = Open in Spotify
 # Spotify Web API setup + like
 spotify-setup = Spotify Setup
 spotify-settings-open = Spotify settings
-spotify-settings-hint = Configure Spotify library access via the gear icon below.
+spotify-settings-title = Spotify Settings
+spotify-settings-hint = Configure Spotify library access from Settings.
+spotify-setup-intro = Connect your Spotify account to save tracks to your library.
+back = Back
 spotify-client-id-placeholder = Spotify Client ID
 spotify-redirect-uri-label = Redirect URI for your app:
 spotify-howto-1 = 1. Go to developer.spotify.com/dashboard

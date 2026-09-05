@@ -28,8 +28,51 @@ const POLL_INTERVAL: Duration = Duration::from_millis(750);
 /// Fast tick for smooth marquee + progress bar.
 const TICK_INTERVAL: Duration = Duration::from_millis(33);
 const POPUP_ART: u16 = 128;
-const SPOTIFY_GREEN: [f32; 4] = [0.114, 0.725, 0.329, 1.0];
+const POPUP_WIDTH: f32 = 340.0;
+const POPUP_HEIGHT: f32 = 420.0;
 const PANEL_PROGRESS_WIDTH: f32 = crate::marquee::VIEWPORT_WIDTH;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupPage {
+    Player,
+    SpotifySettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PopupNavigation {
+    pages: Vec<PopupPage>,
+}
+
+impl Default for PopupNavigation {
+    fn default() -> Self {
+        Self {
+            pages: vec![PopupPage::Player],
+        }
+    }
+}
+
+impl PopupNavigation {
+    fn current(&self) -> PopupPage {
+        self.pages.last().copied().unwrap_or(PopupPage::Player)
+    }
+
+    fn open_settings(&mut self) {
+        if self.current() != PopupPage::SpotifySettings {
+            self.pages.push(PopupPage::SpotifySettings);
+        }
+    }
+
+    fn back(&mut self) {
+        if self.pages.len() > 1 {
+            self.pages.pop();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pages.clear();
+        self.pages.push(PopupPage::Player);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct PanelDiagnosticSnapshot {
@@ -150,8 +193,8 @@ pub struct AppModel {
     /// Cosmic config handle for reading/writing app settings.
     cosmic_config: Option<cosmic_config::Config>,
     popup: Option<Id>,
-    /// When true, the popup shows the expandable Spotify setup section.
-    spotify_settings_open: bool,
+    /// Navigation stack for the mutually exclusive popup pages.
+    popup_navigation: PopupNavigation,
     config: Config,
     track: TrackSnapshot,
     position_sampled_at: Instant,
@@ -179,7 +222,7 @@ impl Default for AppModel {
             core: cosmic::Core::default(),
             cosmic_config: None,
             popup: None,
-            spotify_settings_open: false,
+            popup_navigation: PopupNavigation::default(),
             config: Config::default(),
             track: TrackSnapshot::default(),
             position_sampled_at: Instant::now(),
@@ -205,8 +248,8 @@ impl Default for AppModel {
 pub enum Message {
     TogglePopup,
     PopupClosed(Id),
-    /// Expand/collapse the Spotify setup section inside the popup.
-    ToggleSpotifySettings,
+    OpenSpotifySettings,
+    PopupBack,
     WindowDiagnostic {
         id: Id,
         event: WindowDiagnosticEvent,
@@ -398,9 +441,10 @@ impl cosmic::Application for AppModel {
             Message::TogglePopup => {
                 return if let Some(p) = self.popup.take() {
                     tracing::info!(popup_id = ?p, "popup close requested");
-                    self.spotify_settings_open = false;
+                    self.popup_navigation.reset();
                     destroy_popup(p)
                 } else {
+                    self.popup_navigation.reset();
                     let new_id = Id::unique();
                     self.popup.replace(new_id);
                     tracing::info!(
@@ -408,8 +452,8 @@ impl cosmic::Application for AppModel {
                         parent_id = ?self.core.main_window_id(),
                         min_width = 320.0,
                         max_width = 380.0,
-                        min_height = 180.0,
-                        max_height = 640.0,
+                        min_height = POPUP_HEIGHT,
+                        max_height = POPUP_HEIGHT,
                         "popup open requested"
                     );
                     let mut popup_settings = self.core.applet.get_popup_settings(
@@ -419,12 +463,13 @@ impl cosmic::Application for AppModel {
                         None,
                         None,
                     );
-                    // Tall enough for the expandable Spotify setup section.
+                    // Both pages share one stable viewport; their bodies scroll
+                    // instead of changing the popup's size.
                     popup_settings.positioner.size_limits = Limits::NONE
                         .max_width(380.0)
                         .min_width(320.0)
-                        .min_height(180.0)
-                        .max_height(640.0);
+                        .min_height(POPUP_HEIGHT)
+                        .max_height(POPUP_HEIGHT);
                     get_popup(popup_settings)
                 };
             }
@@ -432,16 +477,16 @@ impl cosmic::Application for AppModel {
                 if is_popup_id(self.popup, id) {
                     tracing::info!(popup_id = ?id, "popup closed");
                     self.popup = None;
-                    self.spotify_settings_open = false;
+                    self.popup_navigation.reset();
                 }
             }
-            Message::ToggleSpotifySettings => {
-                self.spotify_settings_open = !self.spotify_settings_open;
-                tracing::debug!(
-                    expanded = self.spotify_settings_open,
-                    popup_id = ?self.popup,
-                    "Spotify setup section toggled"
-                );
+            Message::OpenSpotifySettings => {
+                self.popup_navigation.open_settings();
+                tracing::debug!(popup_id = ?self.popup, "Spotify settings page opened");
+            }
+            Message::PopupBack => {
+                self.popup_navigation.back();
+                tracing::debug!(popup_id = ?self.popup, "popup navigated back");
             }
             Message::WindowDiagnostic { id, event } => {
                 let role = self.surface_role(id);
@@ -1004,58 +1049,77 @@ impl AppModel {
             .into()
     }
 
-    /// Popup content: player controls + gear footer; optional expandable setup.
+    /// Popup content: one stable viewport with mutually exclusive pages.
     fn view_popup(&self) -> Element<'_, Message> {
-        let mut col = widget::column::with_capacity(5)
-            .spacing(8)
-            .padding(12)
-            .width(Length::Fixed(340.0));
-
-        if self.track.connected {
-            col = col.push(self.popup_playing());
-        } else {
-            col = col
-                .push(widget::text::title4(fl!("offline")))
-                .push(widget::text::body(fl!("nothing-playing")));
-
-            if self.spotify_auth == AuthState::Unconfigured && !self.spotify_settings_open {
-                col = col.push(widget::text::caption(fl!("spotify-settings-hint")));
-            }
-
-            col = col.push(self.popup_settings_footer(false));
-        }
-
-        if self.spotify_settings_open {
-            col = col.push(self.spotify_setup_section());
-        }
-
-        self.core.applet.popup_container(col).into()
-    }
-
-    /// Footer row: optional Open in Spotify on the left, gear on the right.
-    /// Gear toggles the expandable Spotify setup section below.
-    fn popup_settings_footer(&self, show_open_spotify: bool) -> Element<'_, Message> {
-        let gear_icon = if self.spotify_settings_open {
-            "go-up-symbolic"
-        } else {
-            "preferences-system-symbolic"
+        let page = match self.popup_navigation.current() {
+            PopupPage::Player => self.player_page(),
+            PopupPage::SpotifySettings => self.spotify_settings_page(),
         };
 
-        let gear = widget::button::icon(widget::icon::from_name(gear_icon).size(16))
-            .on_press(Message::ToggleSpotifySettings)
-            .tooltip(fl!("spotify-settings-open"));
+        let viewport = widget::container(page)
+            .padding(12)
+            .width(Length::Fixed(POPUP_WIDTH))
+            .height(Length::Fill);
 
-        let mut row = widget::row::with_capacity(3)
+        self.core.applet.popup_container(viewport).into()
+    }
+
+    fn player_page(&self) -> Element<'_, Message> {
+        let gear =
+            widget::button::icon(widget::icon::from_name("preferences-system-symbolic").size(16))
+                .on_press(Message::OpenSpotifySettings)
+                .tooltip(fl!("spotify-settings-open"));
+
+        let header: Element<'_, Message> = widget::row::with_capacity(3)
+            .align_y(Vertical::Center)
+            .push(widget::text::title4(fl!("app-title")))
+            .push(space::horizontal())
+            .push(gear)
+            .into();
+
+        let body: Element<'_, Message> = if self.track.connected {
+            self.popup_playing()
+        } else {
+            let mut offline = widget::column::with_capacity(4)
+                .spacing(8)
+                .push(widget::text::title4(fl!("offline")))
+                .push(widget::text::body(fl!("nothing-playing")).wrapping(Wrapping::Word));
+
+            if self.spotify_auth == AuthState::Unconfigured {
+                offline = offline.push(
+                    widget::text::caption(fl!("spotify-settings-hint")).wrapping(Wrapping::Word),
+                );
+            }
+
+            offline.into()
+        };
+
+        widget::column::with_capacity(2)
+            .spacing(12)
+            .push(header)
+            .push(widget::scrollable::vertical(body).height(Length::Fill))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn spotify_settings_page(&self) -> Element<'_, Message> {
+        let back = widget::button::icon(widget::icon::from_name("go-previous-symbolic").size(16))
+            .on_press(Message::PopupBack)
+            .tooltip(fl!("back"));
+
+        let header: Element<'_, Message> = widget::row::with_capacity(2)
             .spacing(8)
-            .align_y(Vertical::Center);
+            .align_y(Vertical::Center)
+            .push(back)
+            .push(widget::text::title4(fl!("spotify-settings-title")))
+            .into();
 
-        if show_open_spotify {
-            row = row.push(
-                widget::button::standard(fl!("open-spotify")).on_press(Message::OpenInSpotify),
-            );
-        }
-
-        row.push(space::horizontal()).push(gear).into()
+        widget::column::with_capacity(2)
+            .spacing(12)
+            .push(header)
+            .push(widget::scrollable::vertical(self.spotify_setup_section()).height(Length::Fill))
+            .height(Length::Fill)
+            .into()
     }
 
     fn panel_playing(&self) -> Element<'_, Message> {
@@ -1138,9 +1202,9 @@ impl AppModel {
 
         let meta: Element<'_, Message> = widget::column::with_capacity(3)
             .spacing(4)
-            .push(widget::text::title4(title_text))
-            .push(widget::text::body(artist_text))
-            .push(widget::text::caption(album_text))
+            .push(widget::text::title4(title_text).wrapping(Wrapping::Word))
+            .push(widget::text::body(artist_text).wrapping(Wrapping::Word))
+            .push(widget::text::caption(album_text).wrapping(Wrapping::Word))
             .width(Length::Fill)
             .into();
 
@@ -1220,15 +1284,17 @@ impl AppModel {
         }
 
         if let Some(error) = &self.spotify_error {
-            player = player.push(widget::text::caption(error.clone()));
+            player = player.push(widget::text::caption(error.clone()).wrapping(Wrapping::Word));
         }
 
-        player.push(self.popup_settings_footer(true)).into()
+        player
+            .push(widget::button::standard(fl!("open-spotify")).on_press(Message::OpenInSpotify))
+            .into()
     }
 
-    /// Build the expandable Spotify setup section (shown under the gear).
+    /// Build the body of the Spotify Settings page.
     fn spotify_setup_section(&self) -> Element<'_, Message> {
-        let mut section = widget::column::with_capacity(6).spacing(6);
+        let mut section = widget::column::with_capacity(8).spacing(8);
 
         let show_howto = matches!(
             self.spotify_auth,
@@ -1236,15 +1302,21 @@ impl AppModel {
         );
         if show_howto {
             section = section
-                .push(widget::text::title4(fl!("spotify-setup")))
-                .push(widget::text::caption(fl!("spotify-howto-1")))
-                .push(widget::text::caption(fl!("spotify-howto-2")))
-                .push(widget::text::caption(fl!("spotify-howto-3")))
-                .push(widget::text::caption(fl!("spotify-howto-4")))
-                .push(widget::text::caption(fl!("spotify-redirect-uri-label")))
-                .push(widget::text::caption("http://127.0.0.1:43821/callback"))
-                .push(widget::text::caption(fl!("spotify-howto-5")))
-                .push(widget::text::caption(fl!("spotify-howto-6")))
+                .push(widget::text::body(fl!("spotify-setup-intro")).wrapping(Wrapping::Word))
+                .push(widget::text::caption(fl!("spotify-howto-1")).wrapping(Wrapping::Word))
+                .push(widget::text::caption(fl!("spotify-howto-2")).wrapping(Wrapping::Word))
+                .push(widget::text::caption(fl!("spotify-howto-3")).wrapping(Wrapping::Word))
+                .push(widget::text::caption(fl!("spotify-howto-4")).wrapping(Wrapping::Word))
+                .push(
+                    widget::text::caption(fl!("spotify-redirect-uri-label"))
+                        .wrapping(Wrapping::Word),
+                )
+                .push(
+                    widget::text::caption("http://127.0.0.1:43821/callback")
+                        .wrapping(Wrapping::Word),
+                )
+                .push(widget::text::caption(fl!("spotify-howto-5")).wrapping(Wrapping::Word))
+                .push(widget::text::caption(fl!("spotify-howto-6")).wrapping(Wrapping::Word))
                 .push(space::vertical().height(Length::Fixed(8.0)));
         }
 
@@ -1290,6 +1362,10 @@ impl AppModel {
                     widget::button::standard(fl!("spotify-disconnect"))
                         .on_press(Message::SpotifyDisconnect),
                 );
+        }
+
+        if let Some(error) = &self.spotify_error {
+            section = section.push(widget::text::caption(error.clone()).wrapping(Wrapping::Word));
         }
 
         section.into()
@@ -1341,11 +1417,11 @@ fn progress_bar<'a>(fraction: f64, width: f32, height: f32) -> Element<'a, Messa
     let fill = widget::container(space::horizontal())
         .width(Length::Fixed(filled))
         .height(Length::Fixed(height))
-        .style(move |_theme| {
+        .style(move |theme: &cosmic::Theme| {
             let mut style = widget::container::Style {
-                background: Some(cosmic::iced::Background::Color(cosmic::iced::Color::from(
-                    SPOTIFY_GREEN,
-                ))),
+                background: Some(cosmic::iced::Background::Color(
+                    theme.cosmic().accent_color().into(),
+                )),
                 ..Default::default()
             };
             style.border.radius = height.into();
@@ -1454,7 +1530,8 @@ fn run_oauth_flow(client_id: &str) -> Result<(), SpotifyApiError> {
 mod tests {
     use super::{
         diagnostics_changed, is_popup_id, mpris_transition_changed, result_matches_current_track,
-        should_log_resize, MprisDiagnosticState, PanelDiagnosticSnapshot,
+        should_log_resize, MprisDiagnosticState, PanelDiagnosticSnapshot, PopupNavigation,
+        PopupPage,
     };
     use crate::mpris::MprisFailureKind;
     use cosmic::iced::window::Id;
@@ -1473,6 +1550,28 @@ mod tests {
         assert!(is_popup_id(Some(popup), popup));
         assert!(!is_popup_id(Some(popup), other));
         assert!(!is_popup_id(None, popup));
+    }
+
+    #[test]
+    fn popup_navigation_is_bounded_and_repeatable() {
+        let mut navigation = PopupNavigation::default();
+        assert_eq!(navigation.current(), PopupPage::Player);
+
+        navigation.back();
+        assert_eq!(navigation.pages, vec![PopupPage::Player]);
+
+        navigation.open_settings();
+        navigation.open_settings();
+        assert_eq!(
+            navigation.pages,
+            vec![PopupPage::Player, PopupPage::SpotifySettings]
+        );
+
+        navigation.back();
+        assert_eq!(navigation.current(), PopupPage::Player);
+        navigation.open_settings();
+        navigation.reset();
+        assert_eq!(navigation.pages, vec![PopupPage::Player]);
     }
 
     #[test]

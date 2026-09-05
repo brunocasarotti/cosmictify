@@ -6,6 +6,7 @@ use crate::mpris::{
     self, format_duration, MprisCommand, MprisFailure, MprisFailureKind, MprisPollOutcome,
     TrackSnapshot,
 };
+use crate::opacity::{opaque_application_style, opaque_popup_style};
 use crate::spotify::{
     self, KeyringError, LoopbackError, OAuthState, SecretServiceTokenStore, SpotifyApiError,
     SpotifyClient, TokenStore,
@@ -412,7 +413,11 @@ impl cosmic::Application for AppModel {
     }
 
     fn view_window(&self, _id: Id) -> Element<'_, Self::Message> {
-        self.view_popup()
+        // Keep the popup's complete drawable area solid, including empty
+        // space around either page while its contents change size.
+        widget::container(self.view_popup())
+            .style(opaque_popup_style)
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -760,7 +765,12 @@ impl cosmic::Application for AppModel {
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
-        Some(cosmic::applet::style())
+        // Applet surfaces are created with alpha support so rounded popup
+        // corners can be composited by Wayland. Clear the drawable area with
+        // the solid theme background instead of libcosmic's transparent
+        // applet clear color; this also prevents a transparent frame while
+        // switching between the player and settings pages.
+        Some(opaque_application_style())
     }
 }
 

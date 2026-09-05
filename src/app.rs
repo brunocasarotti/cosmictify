@@ -1582,10 +1582,16 @@ mod tests {
 
     #[test]
     fn popup_navigation_preserves_settings_state() {
-        let client_id = "e117d2b248334356b28cdf56be6eba18";
+        let persisted_client_id = "e117d2b248334356b28cdf56be6eba18";
+        let edited_client_id = "0123456789abcdef0123456789abcdef";
         let mut app = AppModel::default();
-        app.config.spotify_client_id = client_id.to_string();
-        app.spotify_client_id_input = client_id.to_string();
+        app.config.spotify_client_id = persisted_client_id.to_string();
+
+        // Exercise the same message emitted by the Settings text input so the
+        // test covers user-edited state rather than seeding the field directly.
+        drop(app.update(Message::SpotifyClientIdInput(
+            edited_client_id.to_string(),
+        )));
 
         for _ in 0..8 {
             drop(app.update(Message::OpenSpotifySettings));
@@ -1599,8 +1605,8 @@ mod tests {
 
         assert_eq!(app.popup_navigation.current(), PopupPage::Player);
         assert_eq!(app.popup, None);
-        assert_eq!(app.config.spotify_client_id, client_id);
-        assert_eq!(app.spotify_client_id_input, client_id);
+        assert_eq!(app.config.spotify_client_id, persisted_client_id);
+        assert_eq!(app.spotify_client_id_input, edited_client_id);
     }
 
     #[test]

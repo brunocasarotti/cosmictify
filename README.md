@@ -171,7 +171,7 @@ Cosmictify talks to the Spotify desktop app over **MPRIS on D-Bus** (same family
 ## Releases for maintainers
 
 ```bash
-just release 0.4.1   # tag + GitHub release with tarball/deb
+just release 0.4.2   # tag + GitHub release with tarball/deb
 ```
 
 CI also builds on `v*` tags (`.github/workflows/release.yml`).
@@ -188,7 +188,7 @@ CI also builds on `v*` tags (`.github/workflows/release.yml`).
 
 ## Status
 
-Daily-driver on Pop!_OS 24.04 COSMIC: MPRIS panel/popup plus optional Spotify library like via personal Developer app (**v0.4.1**: the popup follows the COSMIC Frosted setting).
+Daily-driver on Pop!_OS 24.04 COSMIC: MPRIS panel/popup plus optional Spotify library like via personal Developer app (**v0.4.2**: the popup follows the COSMIC Frosted setting and fills the blurred surface without side gaps).
 
 ## Logs and diagnostics
 

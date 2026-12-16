@@ -31,7 +31,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(750);
 /// Fast tick for smooth marquee + progress bar.
 const TICK_INTERVAL: Duration = Duration::from_millis(33);
 const POPUP_ART: u16 = 180;
-const POPUP_WIDTH: f32 = 340.0;
 const POPUP_SURFACE_WIDTH: u32 = 360;
 // Minimum viewport that keeps the complete player (including like/error states)
 // visible without making the main page scrollable.
@@ -1343,9 +1342,11 @@ impl AppModel {
             PopupPage::SpotifySettings => self.spotify_settings_page(),
         };
 
+        // Paint the native background across the same width as the compositor blur.
+        // Move the former 10px side gaps inside the viewport to preserve content width.
         let viewport = widget::container(page)
-            .padding(12)
-            .width(Length::Fixed(POPUP_WIDTH))
+            .padding([12, 22])
+            .width(Length::Fixed(POPUP_SURFACE_WIDTH as f32))
             // `popup_container` autosizes to its child. A fixed child height is
             // therefore required; positioner limits alone do not stop the
             // surface from shrinking to the current page's content.
@@ -2081,19 +2082,46 @@ fn run_oauth_flow(client_id: &str) -> Result<(), SpotifyApiError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppModel, LikeIcon, LikeState, Message, MprisDiagnosticState, PanelDiagnosticSnapshot,
-        PopupNavigation, PopupPage, UpdateState, apply_check_result, apply_install_result,
-        begin_check, begin_install, diagnostics_changed, is_popup_id, like_button_presentation,
-        mpris_transition_changed, popup_viewport_style, result_matches_current_track,
-        should_log_resize,
+        AppModel, LikeIcon, LikeState, Message, MprisDiagnosticState, POPUP_HEIGHT,
+        POPUP_SURFACE_WIDTH, PanelDiagnosticSnapshot, PopupNavigation, PopupPage, UpdateState,
+        apply_check_result, apply_install_result, begin_check, begin_install, diagnostics_changed,
+        is_popup_id, like_button_presentation, mpris_transition_changed, popup_viewport_style,
+        result_matches_current_track, should_log_resize,
     };
     use crate::mpris::MprisFailureKind;
     use crate::update::{CheckError, InstallKind, InstallOutcome, ReleaseInfo};
     use cosmic::Application;
+    use cosmic::iced::advanced::{renderer::Headless, widget::Tree};
     use cosmic::iced::futures::{StreamExt, executor::block_on};
     use cosmic::iced::runtime::{Action as IcedAction, task};
     use cosmic::iced::window::Id;
+    use cosmic::iced::{Font, Limits, Pixels, Rectangle, Size};
     use semver::Version;
+
+    #[test]
+    fn native_popup_background_covers_the_surface_on_both_pages() {
+        let renderer = block_on(<cosmic::Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+        let surface = Size::new(POPUP_SURFACE_WIDTH as f32, POPUP_HEIGHT);
+        let limits = Limits::new(Size::ZERO, surface);
+        let mut app = AppModel::default();
+
+        for page in [PopupPage::Player, PopupPage::SpotifySettings] {
+            if page == PopupPage::SpotifySettings {
+                app.popup_navigation.open_settings();
+            }
+            let mut popup = app.view_popup();
+            let mut tree = Tree::new(&popup);
+            let layout = popup.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            // libcosmic nests its painted container inside an alignment container and Autosize.
+            let background = layout.children()[0].children()[0].bounds();
+            assert_eq!(background, Rectangle::with_size(surface), "{page:?}");
+        }
+    }
 
     #[test]
     fn popup_is_registered_for_cosmic_frosted_settings() {

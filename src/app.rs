@@ -6,7 +6,6 @@ use crate::mpris::{
     self, MprisCommand, MprisFailure, MprisFailureKind, MprisPollOutcome, TrackSnapshot,
     format_duration,
 };
-use crate::opacity::opaque_popup_style;
 use crate::spotify::{
     self, KeyringError, LoopbackError, OAuthState, SecretServiceTokenStore, SpotifyApiError,
     SpotifyClient, TokenStore,
@@ -18,12 +17,12 @@ use crate::{art, fl};
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::mouse::ScrollDelta;
-use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup};
 use cosmic::iced::widget::image::Handle;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::window::Id;
 use cosmic::iced::{self, Length, Limits, Subscription, event, time, window};
 use cosmic::prelude::*;
+use cosmic::surface::{action, surface_task};
 use cosmic::widget::{self, space};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -593,7 +592,7 @@ impl cosmic::Application for AppModel {
                 return if let Some(p) = self.popup.take() {
                     tracing::info!(popup_id = ?p, "popup close requested");
                     self.popup_navigation.reset();
-                    destroy_popup(p)
+                    surface_task(action::destroy_popup(p))
                 } else {
                     self.popup_navigation.reset();
                     let new_id = Id::unique();
@@ -607,21 +606,27 @@ impl cosmic::Application for AppModel {
                         max_height = POPUP_HEIGHT,
                         "popup open requested"
                     );
-                    let mut popup_settings = self.core.applet.get_popup_settings(
-                        self.core.main_window_id().unwrap(),
-                        new_id,
-                        Some((POPUP_SURFACE_WIDTH, POPUP_HEIGHT as u32)),
+                    // Register the popup with libcosmic so it follows the live blur settings.
+                    surface_task(action::app_popup::<Self>(
+                        |_| action::LiveSettings::default(),
+                        move |app| {
+                            let mut settings = app.core.applet.get_popup_settings(
+                                app.core.main_window_id().unwrap(),
+                                new_id,
+                                Some((POPUP_SURFACE_WIDTH, POPUP_HEIGHT as u32)),
+                                None,
+                                None,
+                            );
+                            // Both pages share one stable viewport. Only Settings may scroll.
+                            settings.positioner.size_limits = Limits::NONE
+                                .min_width(POPUP_SURFACE_WIDTH as f32)
+                                .max_width(POPUP_SURFACE_WIDTH as f32)
+                                .min_height(POPUP_HEIGHT)
+                                .max_height(POPUP_HEIGHT);
+                            settings
+                        },
                         None,
-                        None,
-                    );
-                    // Both pages share one stable viewport. Only Settings may
-                    // scroll; the player fits this minimum height in full.
-                    popup_settings.positioner.size_limits = Limits::NONE
-                        .min_width(POPUP_SURFACE_WIDTH as f32)
-                        .max_width(POPUP_SURFACE_WIDTH as f32)
-                        .min_height(POPUP_HEIGHT)
-                        .max_height(POPUP_HEIGHT);
-                    get_popup(popup_settings)
+                    ))
                 };
             }
             Message::PopupClosed(id) => {
@@ -1345,7 +1350,7 @@ impl AppModel {
             // therefore required; positioner limits alone do not stop the
             // surface from shrinking to the current page's content.
             .height(Length::Fixed(POPUP_HEIGHT))
-            .style(opaque_popup_style);
+            .style(popup_viewport_style);
 
         self.core.applet.popup_container(viewport).into()
     }
@@ -1952,6 +1957,11 @@ fn is_popup_id(popup: Option<Id>, closed: Id) -> bool {
     popup == Some(closed)
 }
 
+fn popup_viewport_style(_theme: &cosmic::Theme) -> widget::container::Style {
+    // Let the native popup supply the background, border, and foreground colors.
+    widget::container::Style::default()
+}
+
 fn progress_bar<'a>(fraction: f64, width: f32, height: f32) -> Element<'a, Message> {
     let fraction = fraction.clamp(0.0, 1.0) as f32;
     let filled = (width * fraction).max(if fraction > 0.0 { 1.0 } else { 0.0 });
@@ -2074,13 +2084,64 @@ mod tests {
         AppModel, LikeIcon, LikeState, Message, MprisDiagnosticState, PanelDiagnosticSnapshot,
         PopupNavigation, PopupPage, UpdateState, apply_check_result, apply_install_result,
         begin_check, begin_install, diagnostics_changed, is_popup_id, like_button_presentation,
-        mpris_transition_changed, result_matches_current_track, should_log_resize,
+        mpris_transition_changed, popup_viewport_style, result_matches_current_track,
+        should_log_resize,
     };
     use crate::mpris::MprisFailureKind;
     use crate::update::{CheckError, InstallKind, InstallOutcome, ReleaseInfo};
     use cosmic::Application;
+    use cosmic::iced::futures::{StreamExt, executor::block_on};
+    use cosmic::iced::runtime::{Action as IcedAction, task};
     use cosmic::iced::window::Id;
     use semver::Version;
+
+    #[test]
+    fn popup_is_registered_for_cosmic_frosted_settings() {
+        let mut app = AppModel::default();
+        let parent = Id::unique();
+        app.core.set_main_window_id(Some(parent));
+        app.core.set_app_type(cosmic::core::AppType::Applet);
+        let mut runtime = cosmic::app::cosmic::Cosmic::new(app);
+
+        let open = runtime.update(cosmic::Action::App(Message::TogglePopup));
+        let mut actions = task::into_stream(open).expect("opening the popup must emit a task");
+        let Some(IcedAction::Output(action)) = block_on(actions.next()) else {
+            panic!("the popup must be opened through libcosmic, not directly through iced");
+        };
+        let _wayland_task = runtime.update(action);
+
+        let id = runtime.app.popup.expect("popup must have an id");
+        let (registered_parent, surface, live_settings, _) = &runtime.surface_views[&id];
+        assert_eq!(*registered_parent, Some(parent));
+        assert_eq!(live_settings(&runtime.app).blur, None);
+        let mut theme = cosmic::Theme::dark().cosmic().clone();
+        for enabled in [false, true] {
+            theme.frosted_applets = enabled;
+            let theme = cosmic::Theme::custom(std::sync::Arc::new(theme.clone()));
+            assert_eq!(runtime.app.core.blur(&theme, Some(*surface)), enabled);
+        }
+    }
+
+    #[test]
+    fn popup_viewport_leaves_the_native_popup_style_visible() {
+        let themes = [
+            cosmic::Theme::light(),
+            cosmic::Theme::dark(),
+            cosmic::Theme::light_hc(),
+            cosmic::Theme::dark_hc(),
+        ];
+
+        for theme in themes {
+            let style = popup_viewport_style(&theme);
+            assert!(
+                style.background.is_none(),
+                "viewport must not paint a background"
+            );
+            assert_eq!(style.border.width, 0.0);
+            assert_eq!(style.text_color, None);
+            assert_eq!(style.icon_color, None);
+        }
+    }
 
     fn update_release() -> ReleaseInfo {
         ReleaseInfo {

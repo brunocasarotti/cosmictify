@@ -1326,13 +1326,14 @@ impl AppModel {
     }
 
     fn panel_offline(&self) -> Element<'_, Message> {
-        // Non-symbolic size is larger (XS: 24 vs symbolic 16).
-        let (w, _) = self.core.applet.suggested_size(false);
-        widget::icon::from_name("multimedia-player-symbolic")
-            .size(w)
-            .symbolic(true)
-            .icon()
-            .into()
+        let (w, h) = self.core.applet.suggested_size(true);
+        widget::icon::from_svg_bytes(
+            &include_bytes!("../resources/icons/music-note-symbolic.svg")[..],
+        )
+        .symbolic(true)
+        .icon()
+        .size(w.min(h))
+        .into()
     }
 
     /// Popup content: one stable viewport with mutually exclusive pages.
@@ -2095,8 +2096,27 @@ mod tests {
     use cosmic::iced::futures::{StreamExt, executor::block_on};
     use cosmic::iced::runtime::{Action as IcedAction, task};
     use cosmic::iced::window::Id;
-    use cosmic::iced::{Font, Limits, Pixels, Rectangle, Size};
+    use cosmic::iced::{Font, Length, Limits, Pixels, Rectangle, Size};
     use semver::Version;
+
+    #[test]
+    fn offline_icon_uses_the_panels_symbolic_size() {
+        use cosmic::applet::{Size as AppletSize, cosmic_panel_config::PanelSize};
+
+        let mut app = AppModel::default();
+        for preset in [PanelSize::XS, PanelSize::S] {
+            app.core.applet.size = AppletSize::PanelSize(preset);
+            let (width, height) = app.core.applet.suggested_size(true);
+            let icon = app.panel_offline();
+            assert_eq!(
+                icon.as_widget().size(),
+                Size::new(
+                    Length::Fixed(f32::from(width)),
+                    Length::Fixed(f32::from(height)),
+                )
+            );
+        }
+    }
 
     #[test]
     fn native_popup_background_covers_the_surface_on_both_pages() {
